@@ -84,10 +84,29 @@ public final class Horse: ObservableObject {
         /// the class name; SwiftUI needs `.horseScreen("…")` either way, since one hosting
         /// controller is the whole app.
         public var screenTracking: ScreenTracking
+        /// Observer mode: another SDK (RevenueCat, say) still sells and completes purchases, and
+        /// Horse only records them — for running both side by side while an app moves over.
+        ///
+        /// - No transaction is ever finished by Horse, whatever `finishTransactions` says: the
+        ///   other SDK finishes them, and finishing twice would hide them from it.
+        /// - What the Apple ID owns on this device is sent at launch and on every foreground,
+        ///   as the other SDK does, so `restorePolicy` is treated as `.automatic`.
+        /// - Renewals and purchases from other devices arrive through StoreKit as usual. A
+        ///   purchase the other SDK makes in this session is sent at the next foreground, or at
+        ///   once when the app calls `recordPurchase(productID:)` after it.
+        ///
+        /// Keep the app's access checks on the other SDK until the cut-over; Horse's
+        /// `isEntitled` is there to compare. Default `false`.
+        public var observerMode: Bool
 
-        public init(apiKey: String, appUserID: String? = nil, baseURL: URL, logLevel: HorseLogLevel = .warn, finishTransactions: Bool = true, restorePolicy: RestorePolicy = .onRestore, startPolicy: StartPolicy = .automatic, userDefaults: UserDefaults = .standard, analytics: Analytics = .on, screenTracking: ScreenTracking = .manual) {
-            self.apiKey = apiKey; self.appUserID = appUserID; self.baseURL = baseURL; self.logLevel = logLevel; self.finishTransactions = finishTransactions; self.restorePolicy = restorePolicy; self.userDefaults = userDefaults; self.analytics = analytics; self.screenTracking = screenTracking; self.startPolicy = startPolicy
+        public init(apiKey: String, appUserID: String? = nil, baseURL: URL, logLevel: HorseLogLevel = .warn, finishTransactions: Bool = true, restorePolicy: RestorePolicy = .onRestore, startPolicy: StartPolicy = .automatic, userDefaults: UserDefaults = .standard, analytics: Analytics = .on, screenTracking: ScreenTracking = .manual, observerMode: Bool = false) {
+            self.apiKey = apiKey; self.appUserID = appUserID; self.baseURL = baseURL; self.logLevel = logLevel; self.finishTransactions = finishTransactions; self.restorePolicy = restorePolicy; self.userDefaults = userDefaults; self.analytics = analytics; self.screenTracking = screenTracking; self.startPolicy = startPolicy; self.observerMode = observerMode
             }
+
+        /// Whether the SDK finishes transactions: never in observer mode.
+        var finishes: Bool { finishTransactions && !observerMode }
+        /// The restore policy the SDK follows: `.automatic` in observer mode.
+        var effectiveRestorePolicy: RestorePolicy { observerMode ? .automatic : restorePolicy }
     }
 
     public static let customerInfoDidChangeNotification = Notification.Name("HorseCustomerInfoDidChange")
@@ -263,6 +282,9 @@ public final class Horse: ObservableObject {
     }
 
     func start() {
+        if configuration.observerMode {
+            HorseLog.info("observer mode: another SDK completes purchases; Horse records them and finishes none")
+        }
         // A purchase made in this install must be recognised whatever the policy, and
         // watching StoreKit costs no request.
         updatesTask = Task.detached(priority: .background) { [weak self] in
@@ -293,14 +315,14 @@ public final class Horse: ObservableObject {
             _ = await self.fetchRemoteConfig()
             // Only claim what the Apple ID already owns when the app opted into that; the
             // default is to wait for an explicit Restore Purchases (or a new purchase).
-            if self.configuration.restorePolicy == .automatic { await self.syncTransactionsIfNeeded(force: false) }
+            if self.configuration.effectiveRestorePolicy == .automatic { await self.syncTransactionsIfNeeded(force: false) }
         }
         #if canImport(UIKit) && !os(watchOS)
         NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
                 await self.retryPending()
-                if self.configuration.restorePolicy == .automatic { await self.syncTransactionsIfNeeded(force: false) }
+                if self.configuration.effectiveRestorePolicy == .automatic { await self.syncTransactionsIfNeeded(force: false) }
                 // Always re-read entitlements on foreground (throttled): the server may have
                 // changed them without anything changing on the device — a refund, a support
                 // grant, or a testing block. Without this, such changes only land on a cold
@@ -384,7 +406,7 @@ public final class Horse: ObservableObject {
     /// unlock itself, which is exactly what an explicit restore is for. The offline case is
     /// unaffected: when the server can't be reached at all we still serve the cached info.
     private func mergedWithLocal(_ server: CustomerInfo) async -> CustomerInfo {
-        guard configuration.restorePolicy == .automatic else { return server }
+        guard configuration.effectiveRestorePolicy == .automatic else { return server }
         let local = await LocalEntitlements.snapshot(config: config)
         if !local.entitlements.isEmpty && local.entitlements.keys.contains(where: { server.entitlements.active[$0] == nil }) {
             HorseLog.info("device has entitlements the server lacks; scheduling sync")
@@ -399,7 +421,7 @@ public final class Horse: ObservableObject {
         // (the "server unreachable" fallback) is how a sandbox device with an old
         // subscription would skip the paywall on every reinstall.
         let local: LocalEntitlements.Snapshot
-        if configuration.restorePolicy == .automatic {
+        if configuration.effectiveRestorePolicy == .automatic {
             local = await LocalEntitlements.snapshot(config: config)
         } else {
             local = LocalEntitlements.Snapshot()
@@ -433,7 +455,7 @@ public final class Horse: ObservableObject {
         publish(merged)
         // Logging in identifies a user; it does not by itself claim whatever the Apple ID owns.
         // Call `syncPurchases()` after login if that is what the app wants.
-        if configuration.restorePolicy == .automatic { await syncTransactionsIfNeeded(force: true) }
+        if configuration.effectiveRestorePolicy == .automatic { await syncTransactionsIfNeeded(force: true) }
         _ = await fetchRemoteConfig(force: true)
         return (merged, info.firstSeen.timeIntervalSinceNow > -60)
     }
@@ -578,7 +600,7 @@ public final class Horse: ObservableObject {
             if tx == nil { HorseLog.warn("StoreKit returned an unverified transaction; the server will verify it against Apple") }
             do {
                 let info = try await postTransactions([jws], isRestore: false, paywall: paywall)
-                if configuration.finishTransactions { await tx?.finish() }
+                if configuration.finishes { await tx?.finish() }
                 return PurchaseResult(customerInfo: info, transaction: tx, userCancelled: false, syncedWithServer: true)
             } catch {
                 // Server unreachable: unlock from local StoreKit state, keep the transaction
@@ -626,7 +648,7 @@ public final class Horse: ObservableObject {
         var local = await LocalEntitlements.snapshot(config: config)
         // A failed sync of one product must not import every other purchase the Apple ID
         // already owns — that would restore a previous subscription as a side effect.
-        if configuration.restorePolicy == .onRestore, let productID {
+        if configuration.effectiveRestorePolicy == .onRestore, let productID {
             local.purchased = local.purchased.intersection([productID])
             local.activeSubscriptions = local.activeSubscriptions.intersection([productID])
             local.entitlements = local.entitlements.filter { $0.value.productIdentifier == productID }
@@ -679,10 +701,33 @@ public final class Horse: ObservableObject {
         }
         let info = try await postTransactions(Array(Set(jws)), isRestore: isRestore)
         storage.pendingTransactions = []
-        if configuration.finishTransactions { for tx in local.unfinished { await tx.finish() } }
+        if configuration.finishes { for tx in local.unfinished { await tx.finish() } }
         storage.lastSyncFingerprint = fingerprint(local.jws)
         storage.lastSyncAt = Date()
         return info
+    }
+
+    /// Observer mode: send a purchase another SDK just made, straight away. Call it after that
+    /// SDK reports success, with the product's id; Horse reads the latest transaction for it
+    /// from StoreKit and sends it without finishing it. Without this call the purchase still
+    /// arrives, at the next foreground. Credited to the paywall on screen, as `purchase` is.
+    /// Works outside observer mode too, and never throws: a failed send is queued and retried.
+    @discardableResult
+    public func recordPurchase(productID: String) async -> CustomerInfo? {
+        guard let result = await Transaction.latest(for: productID) else {
+            HorseLog.warn("recordPurchase: StoreKit has no transaction for \(productID)")
+            return nil
+        }
+        let jws = result.jwsRepresentation
+        do {
+            let info = try await postTransactions([jws], isRestore: false, paywall: paywalls.contextForProduct())
+            if configuration.finishes, case .verified(let tx) = result { await tx.finish() }
+            return info
+        } catch {
+            HorseLog.warn("recordPurchase failed, queued: \(error.localizedDescription)")
+            if !storage.pendingTransactions.contains(jws) { storage.pendingTransactions.append(jws) }
+            return nil
+        }
     }
 
     // MARK: Product analytics
@@ -869,7 +914,7 @@ public final class Horse: ObservableObject {
             do {
                 let info = try await self.postTransactions(Array(Set(local.jws + pending)), isRestore: false)
                 self.storage.pendingTransactions = []
-                if self.configuration.finishTransactions { for tx in local.unfinished { await tx.finish() } }
+                if self.configuration.finishes { for tx in local.unfinished { await tx.finish() } }
                 self.storage.lastSyncFingerprint = fp
                 self.storage.lastSyncAt = Date()
                 return info
@@ -888,7 +933,7 @@ public final class Horse: ObservableObject {
         guard !pending.isEmpty else { return }
         // Under .onRestore, never piggy-back the Apple ID's other current entitlements
         // onto a pending retry — that would silently restore a previous subscription.
-        if configuration.restorePolicy == .onRestore {
+        if configuration.effectiveRestorePolicy == .onRestore {
             do {
                 _ = try await postTransactions(pending, isRestore: false)
                 storage.pendingTransactions = []
@@ -924,16 +969,16 @@ public final class Horse: ObservableObject {
         // Renewals, Ask-to-Buy approvals, refunds, purchases made on other devices…
         let jws = result.jwsRepresentation
         let tx: Transaction? = { if case .verified(let t) = result { return t } else { return nil } }()
-        if configuration.restorePolicy == .onRestore {
+        if configuration.effectiveRestorePolicy == .onRestore {
             guard let tx else {
                 HorseLog.info("ignoring unverified transaction update — this app user id has to restore it")
                 return
             }
-            if !Horse.shouldClaim(purchaseDate: tx.purchaseDate, originalPurchaseDate: tx.originalPurchaseDate, productID: tx.productID, ownedProductIDs: Set(latestInfo?.allPurchasedProductIdentifiers ?? []), policy: configuration.restorePolicy, sessionStart: sessionStart) {
+            if !Horse.shouldClaim(purchaseDate: tx.purchaseDate, originalPurchaseDate: tx.originalPurchaseDate, productID: tx.productID, ownedProductIDs: Set(latestInfo?.allPurchasedProductIdentifiers ?? []), policy: configuration.effectiveRestorePolicy, sessionStart: sessionStart) {
                 HorseLog.info("ignoring replayed purchase \(tx.productID) — this app user id has to restore it")
                 // Finish it anyway so StoreKit stops re-delivering it every launch; the purchase
                 // stays with the Apple ID and Restore Purchases still finds it.
-                if configuration.finishTransactions { await tx.finish() }
+                if configuration.finishes { await tx.finish() }
                 return
             }
         }
@@ -947,13 +992,13 @@ public final class Horse: ObservableObject {
         }
         do {
             _ = try await postTransactions([jws], isRestore: false)
-            if configuration.finishTransactions { await tx?.finish() }
+            if configuration.finishes { await tx?.finish() }
         } catch {
             HorseLog.warn("update sync failed, queued: \(error.localizedDescription)")
             storage.pendingTransactions.append(jws)
             // Don't import the Apple ID's other current entitlements on a failed
             // update — that would restore a previous subscription as a side effect.
-            if configuration.restorePolicy == .automatic {
+            if configuration.effectiveRestorePolicy == .automatic {
                 _ = await localFallbackAfterPurchase()
             }
         }

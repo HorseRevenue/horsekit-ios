@@ -67,6 +67,23 @@ The app's public key and its notification URL are on the app's **Settings** tab 
 On visionOS a purchase needs a scene to show its sheet in, and the SDK has no view to take one from:
 it uses the scene of the app's key window.
 
+### Observer mode (next to another SDK)
+
+While an app moves over from another purchases SDK, Horse can run beside it and only record:
+
+```swift
+Horse.configure(with: .init(apiKey: "pk_…", appUserID: currentUserID,
+                            baseURL: URL(string: "https://tally-api-755619271848.us-central1.run.app")!,
+                            observerMode: true))
+
+// After the other SDK reports a successful purchase (optional: it arrives at the next foreground anyway):
+await Horse.shared.recordPurchase(productID: product.id)
+```
+
+Horse then finishes no transaction (the other SDK does), and sends what the Apple ID owns at launch
+and on every foreground. Keep access checks on the other SDK until the cut-over, and pass both SDKs
+the same app user id so the numbers line up.
+
 ### Paywall conversion
 
 Tell Horse when a paywall appears and when it goes away. The dashboard then divides each paywall's
