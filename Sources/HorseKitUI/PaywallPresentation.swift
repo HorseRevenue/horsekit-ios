@@ -14,6 +14,39 @@ extension View {
     public func presentPaywallIfNeeded(requiredEntitlement: String, placement: String? = nil) -> some View {
         modifier(EntitlementGate(entitlement: requiredEntitlement, placement: placement))
     }
+
+    /// Opens the `launch_paywall` page (`Horse.launchPaywallKey`) once, for a new install without
+    /// `requiredEntitlement`: e.g. a creator's link that switches onboarding off and sends its
+    /// people straight to the creator's offer. Put it on the app's main screen (after onboarding),
+    /// not on the onboarding. Does nothing while the remote config doesn't set it.
+    public func presentLaunchPaywall(requiredEntitlement: String) -> some View {
+        modifier(LaunchPaywall(entitlement: requiredEntitlement))
+    }
+}
+
+private struct LaunchPaywall: ViewModifier {
+    let entitlement: String
+    @State private var page: String?
+
+    func body(content: Content) -> some View {
+        content
+            .presentPaywall(isPresented: Binding(get: { page != nil }, set: { if !$0 { page = nil } }), placement: page)
+            .task {
+                guard Horse.isConfigured else { return }
+                if Horse.shared.customerInfo == nil { _ = try? await Horse.shared.customerInfo() }
+                _ = await Horse.shared.fetchRemoteConfig()
+                check()
+                // A link applied later in this first day (it opened the app) can still set one.
+                for await _ in NotificationCenter.default.notifications(named: Horse.remoteConfigDidChangeNotification) {
+                    check()
+                }
+            }
+    }
+
+    @MainActor private func check() {
+        guard page == nil, !Horse.shared.isEntitled(entitlement) else { return }
+        page = Horse.shared.takeLaunchPaywall()
+    }
 }
 
 private struct PaywallPresenter: ViewModifier {

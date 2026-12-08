@@ -281,6 +281,42 @@ on the customer and reports installs, purchases and revenue by campaign on the d
 Search Ads tab. The simulator has no token; TestFlight and Xcode builds get Apple's sample answer,
 which the dashboard counts apart.
 
+### Tracking links (`HorseKit`, `HorseKitUI`)
+
+A tracking link (`https://example.com/l/maya`) can set what the people who come from it see: its
+paywalls and remote config values, chosen on the link's page in the dashboard. A new install that
+tapped the link first needs nothing: Horse matches its first launch to the tap, so the first remote
+config and offerings it fetches already follow the link. Three calls cover the rest.
+
+**The link opens the app** (a universal link on your domain, or `myapp://l/maya`):
+
+```swift
+// First thing in the app's link handler; nil means it isn't a tracking link.
+if let result = await Horse.shared.handleLink(url) {
+    if result == .applied { /* refresh offerings and what's on screen */ }
+    return
+}
+```
+
+**Someone types a code**: one box takes access codes and creators' codes (the link's name, `MAYA`):
+
+```swift
+switch try await Horse.shared.redeemCode(text) {
+case .access(let info, _): /* the code's entitlement is on */
+case .creatorCode:         /* the link applies: show its paywall now */
+}   // throws RedeemCodeError.invalid when it's neither
+```
+
+**A paywall at launch**: set `launch_paywall` to a page (`default`) on the link, usually with
+onboarding switched off, and a new install opens on it once:
+
+```swift
+MainView().presentLaunchPaywall(requiredEntitlement: "pro")   // SwiftUI, on the main screen
+if let page = Horse.shared.takeLaunchPaywall() { showPaywall(page) }   // or by hand, e.g. UIKit
+```
+
+`applyLink(_:via:)` is the call underneath, for a link name the app gets some other way.
+
 ## Versioning
 
 [Semantic versioning](https://semver.org), tags like `1.4.0`:

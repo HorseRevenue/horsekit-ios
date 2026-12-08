@@ -211,6 +211,10 @@ public final class Horse: ObservableObject {
         self.paywalls = PaywallReporter(storage: storage) { appUserID, events, environment in
             try await api.postPaywallEvents(appUserID, events: events, environment: environment)
         }
+        if storage.installedAt == nil {
+            // An id already stored means HorseKit ran here before this version started keeping the date.
+            storage.installedAt = (storage.appUserID == nil && storage.anonymousID == nil) ? Date() : .distantPast
+        }
         let appUserID: String
         if let provided = configuration.appUserID, !provided.isEmpty {
             appUserID = provided
@@ -838,6 +842,145 @@ public final class Horse: ObservableObject {
             HorseLog.warn("joinExperiment(\(experimentID), \(variantID)) failed: \(error.localizedDescription)")
             return false
         }
+    }
+
+    // MARK: Tracking links
+
+    /// How the app learned that this person came from a tracking link.
+    public enum LinkSource: String, Sendable {
+        /// They tapped the link with the app installed, and it opened the app (a universal link).
+        case opened = "open"
+        /// They typed the link's code (its name: `MAYA` for `…/l/maya`).
+        case code
+    }
+
+    /// What `applyLink(_:via:)` did.
+    public enum LinkResult: Equatable, Sendable {
+        /// The link's settings apply now: they're in `remoteConfig`, and offerings fetched from
+        /// now on follow its paywalls.
+        case applied
+        /// The app has no link or code by that name.
+        case notFound
+        /// Horse couldn't be reached; nothing changed.
+        case failed
+    }
+
+    /// Tells Horse this person came from one of the app's tracking links, so what the link sets
+    /// (paywalls, remote config) applies to them, and running experiments leave them out. Call it
+    /// when a link like `https://example.com/l/maya` opens the app, or when someone types a
+    /// creator's code. A brand-new install that tapped the link before installing needs nothing:
+    /// Horse matches it on its first launch. Refresh offerings afterwards to show the link's
+    /// paywalls; the new values are in `remoteConfig` as soon as this returns
+    /// (`remoteConfigDidChangeNotification` too).
+    @discardableResult
+    public func applyLink(_ name: String, via source: LinkSource) async -> LinkResult {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty, trimmed.count <= 60 else { return .notFound }
+        do {
+            let r = try await api.applyLink(appUserID, link: trimmed, via: source.rawValue)
+            let cfg = RemoteConfig(values: r.params, experiments: r.experiments, fetchedAt: Date())
+            lastConfigFetch = Date()
+            if cfg != latestConfig {
+                latestConfig = cfg
+                remoteConfigValues = cfg
+                storage.saveRemoteConfig(cfg)
+                NotificationCenter.default.post(name: Horse.remoteConfigDidChangeNotification, object: self)
+            }
+            // The link may move paywall pages to other offerings: the next fetch asks again.
+            cachedOfferings = nil
+            return .applied
+        } catch HorseError.server(let status, _, _) where status == 404 {
+            return .notFound
+        } catch {
+            HorseLog.warn("applyLink(\(trimmed)) failed: \(error.localizedDescription)")
+            return .failed
+        }
+    }
+
+    /// The tracking link in `url`, by name: `maya` for `https://example.com/l/maya` (any host: an
+    /// app only receives universal links for its own domains) or `myapp://l/maya`. Nil for every
+    /// other URL, so an app can ask this of each link it's handed and pass the rest on.
+    nonisolated public static func linkName(in url: URL) -> String? {
+        guard let scheme = url.scheme?.lowercased() else { return nil }
+        var parts = url.pathComponents.filter { $0 != "/" }
+        if scheme == "https" || scheme == "http" {
+            guard parts.first?.lowercased() == "l" else { return nil }
+            parts.removeFirst()
+        } else {
+            guard url.host?.lowercased() == "l" else { return nil }
+        }
+        guard parts.count == 1 else { return nil }
+        return linkSlug(parts[0])
+    }
+
+    /// `maya` from what someone typed ("MAYA", " Maya "), when it could be a link's name at all.
+    nonisolated static func linkSlug(_ text: String) -> String? {
+        let name = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return name.range(of: "^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$", options: .regularExpression) != nil ? name : nil
+    }
+
+    /// Hands Horse a tracking link that opened the app, the one call an app's link handler needs:
+    /// nil when `url` isn't one (`linkName(in:)`), so the app handles it as before; otherwise
+    /// what `applyLink(_:via: .opened)` did. After `.applied`, refresh offerings and whatever is
+    /// on screen, and `takeLaunchPaywall()` says whether to open the link's paywall now.
+    @discardableResult
+    public func handleLink(_ url: URL) async -> LinkResult? {
+        guard let name = Horse.linkName(in: url) else { return nil }
+        return await applyLink(name, via: .opened)
+    }
+
+    /// What a code typed in the app's code box turned out to be.
+    public enum CodeOutcome: Sendable {
+        /// An access code: its entitlement is on (the same as `redeem(code:token:)`).
+        case access(customerInfo: CustomerInfo, redemption: CodeRedemption)
+        /// A creator's code, the name of one of the app's tracking links (`MAYA`): the link's
+        /// settings apply now, as `applyLink(_:via: .code)`. Show the link's paywall straight
+        /// away; the launch paywall is spent.
+        case creatorCode
+    }
+
+    /// One code box for both kinds of code: an access code first, then a creator's code. Throws
+    /// what `redeem(code:token:)` throws, `RedeemCodeError.invalid` when it is neither, and
+    /// `HorseError.network` when Horse couldn't say.
+    public func redeemCode(_ code: String, token: String? = nil) async throws -> CodeOutcome {
+        do {
+            let r = try await redeem(code: code, token: token)
+            return .access(customerInfo: r.customerInfo, redemption: r.redemption)
+        } catch RedeemCodeError.invalid {
+            guard token == nil, let name = Horse.linkSlug(code) else { throw RedeemCodeError.invalid }
+            switch await applyLink(name, via: .code) {
+            case .applied:
+                storage.launchPaywallTaken = true
+                return .creatorCode
+            case .notFound:
+                throw RedeemCodeError.invalid
+            case .failed:
+                throw HorseError.network(underlying: "couldn't check the code with Horse")
+            }
+        }
+    }
+
+    /// The remote config key for the paywall a new install opens on: a page (offering or placement
+    /// id) such as `default`, empty for none. Typically set on a creator's link that switches
+    /// onboarding off, so their people land straight on the creator's offer.
+    nonisolated public static let launchPaywallKey = "launch_paywall"
+
+    /// The page to open now as the launch paywall, once per install and only in its first day;
+    /// nil when there's none, it was taken already, or this install is older. Call it when the
+    /// first screen is up and remote config has loaded (an onboarding's own paywall comes first:
+    /// call it after onboarding, or only when onboarding is off), and skip the paywall for a
+    /// subscriber. HorseKitUI's `presentLaunchPaywall(requiredEntitlement:)` does all of that.
+    public func takeLaunchPaywall() -> String? {
+        guard let page = Horse.launchPaywall(in: latestConfig, taken: storage.launchPaywallTaken, installedAt: storage.installedAt, now: Date())
+        else { return nil }
+        storage.launchPaywallTaken = true
+        return page
+    }
+
+    nonisolated static func launchPaywall(in config: RemoteConfig, taken: Bool, installedAt: Date?, now: Date) -> String? {
+        guard !taken, let installedAt, now.timeIntervalSince(installedAt) < 24 * 3600 else { return nil }
+        let page = config.string(launchPaywallKey).trimmingCharacters(in: .whitespacesAndNewlines)
+        return page.isEmpty ? nil : page
     }
 
     // MARK: Attributes

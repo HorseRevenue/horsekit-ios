@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.2.0 — 2026-12-08
+
+Tracking links take three calls, the same in every app:
+
+- **`Horse.shared.handleLink(url)`**: put it first in the app's link handler. A tracking link
+  (`https://<your domain>/l/maya` or `<scheme>://l/maya`) is applied and the result returned; any
+  other URL returns nil and is the app's as before. `Horse.linkName(in:)` is the check on its own.
+- **`Horse.shared.redeemCode(_:)`**: one code box for access codes and creators' codes. It tries an
+  access code first, then the name of a tracking link (`MAYA`), and says which it was
+  (`.access(…)` or `.creatorCode`).
+- **`launch_paywall`** (`Horse.launchPaywallKey`), a remote config value naming the page a new
+  install opens on (`default`), typically set on a creator's link with onboarding switched off.
+  `Horse.shared.takeLaunchPaywall()` hands it over once per install, in its first day; in SwiftUI,
+  `.presentLaunchPaywall(requiredEntitlement:)` on the main screen opens it by itself.
+- **`Horse.shared.applyLink(_:via:)`**, the call underneath: this person came from one of the
+  app's tracking links, because it opened the app (`.opened`) or they typed its code (`.code`).
+  What the link sets in the dashboard (its paywalls and remote config) applies to them from then
+  on, running experiments leave them out, and the cached offerings are cleared so the next fetch
+  follows the link. Returns `.applied`, `.notFound` or `.failed`. A new install that tapped the
+  link before installing needs no call: Horse matches its first launch to the tap.
+
 ## 2.1.0 — 2026-12-08
 
 Observer mode, for an app that keeps another purchases SDK while it moves over to Horse:

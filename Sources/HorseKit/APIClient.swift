@@ -12,7 +12,7 @@ actor HorseAPI {
     /// its kin only to 1.9+, which can fill them in), so it moves with each release that changes
     /// what the SDK understands. From 1.12 it reads Google Play purchases (`play_store`, `paused`); the
     /// server sends older versions those as the App Store's and expired.
-    nonisolated static let sdkVersion = "2.0.0"
+    nonisolated static let sdkVersion = "2.2.0"
 
     init(baseURL: URL, apiKey: String) {
         self.baseURL = baseURL
@@ -156,6 +156,11 @@ actor HorseAPI {
     /// Put this install on a side of a running experiment; answers with the config as it now reads.
     func joinExperiment(_ appUserID: String, experimentID: String, variantID: String) async throws -> RemoteConfigResponse {
         let (data, _) = try await request("POST", "v1/customers/\(Self.encodeUserId(appUserID))/experiments/\(Self.encodeUserId(experimentID))", body: ["variantId": variantID])
+        return try decode(RemoteConfigResponse.self, data)
+    }
+
+    func applyLink(_ appUserID: String, link: String, via: String) async throws -> RemoteConfigResponse {
+        let (data, _) = try await request("POST", "v1/customers/\(Self.encodeUserId(appUserID))/link", body: ["link": link, "via": via])
         return try decode(RemoteConfigResponse.self, data)
     }
 

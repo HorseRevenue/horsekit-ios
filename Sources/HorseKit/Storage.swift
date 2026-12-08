@@ -46,6 +46,19 @@ struct HorseStorage {
         nonmutating set { defaults.set(newValue, forKey: key("lastSyncAt")) }
     }
 
+    /// When this install first ran HorseKit (`.distantPast` for an install that already had an id
+    /// from an earlier version, which knew no such date).
+    var installedAt: Date? {
+        get { defaults.object(forKey: key("installedAt")) as? Date }
+        nonmutating set { defaults.set(newValue, forKey: key("installedAt")) }
+    }
+    /// The `launch_paywall` page has been handed to the app (`takeLaunchPaywall()`), or a creator's
+    /// code showed the link's paywall instead: never again on this install.
+    var launchPaywallTaken: Bool {
+        get { defaults.bool(forKey: key("launchPaywallTaken")) }
+        nonmutating set { defaults.set(newValue, forKey: key("launchPaywallTaken")) }
+    }
+
     /// Apple Search Ads: the server has Apple's answer for this install (never send a token again).
     var searchAdsDone: Bool {
         get { defaults.bool(forKey: key("searchAdsDone")) }
