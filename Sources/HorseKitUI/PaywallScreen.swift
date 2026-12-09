@@ -21,6 +21,7 @@ struct PaywallScreen: View {
             let content = design.content.filter(model.shows)
             let footer = design.footer.filter(model.shows)
             let firstBleeds = content.first.map(Self.bleedsTop) ?? false
+            let notice = model.pricesMissing ? PaywallModel.pricesNoticeBlock(in: content + footer) : nil
             ZStack(alignment: .top) {
                 if isSplit(geo.size) {
                     // The background fills one half, the page the other over the theme's own
@@ -41,11 +42,11 @@ struct PaywallScreen: View {
                     .ignoresSafeArea()
                     HStack(spacing: 0) {
                         Color.clear.frame(width: geo.size.width / 2)
-                        page(content: content, footer: footer, firstBleeds: firstBleeds, safe: safe, split: true)
+                        page(content: content, footer: footer, firstBleeds: firstBleeds, safe: safe, split: true, notice: notice)
                     }
                 } else {
                     PaywallBackground(background: design.background, theme: model.theme).ignoresSafeArea()
-                    page(content: content, footer: footer, firstBleeds: firstBleeds, safe: safe)
+                    page(content: content, footer: footer, firstBleeds: firstBleeds, safe: safe, notice: notice)
                 }
                 closeButton.padding(.top, 2)
             }
@@ -70,12 +71,12 @@ struct PaywallScreen: View {
 
     /// The content scrolling above the footer pinned to the bottom.
     private func page(content: [PaywallBlock], footer: [PaywallBlock], firstBleeds: Bool, safe: EdgeInsets,
-                      split: Bool = false) -> some View {
+                      split: Bool = false, notice: String?) -> some View {
         VStack(spacing: 0) {
-            scroll(content, top: firstBleeds ? 0 : safe.top, statusBar: safe.top, split: split)
+            scroll(content, top: firstBleeds ? 0 : safe.top, statusBar: safe.top, split: split, notice: notice)
             if !footer.isEmpty {
                 VStack(spacing: min(CGFloat(layout.spacing), 12)) {
-                    ForEach(footer) { block(for: $0, first: false, statusBar: 0) }
+                    ForEach(footer) { block(for: $0, first: false, statusBar: 0, notice: notice) }
                 }
                 .padding(.top, layout.footerBackground == nil ? 10 : 14)
                 .padding(.bottom, max(safe.bottom, 12))
@@ -127,13 +128,13 @@ struct PaywallScreen: View {
     /// Split, beside the background: a flexible spacer is there to make room for the picture
     /// behind the page, and the picture isn't behind it any more, so spacers close and the
     /// content sits in the middle of its half.
-    private func scroll(_ blocks: [PaywallBlock], top: CGFloat, statusBar: CGFloat, split: Bool = false) -> some View {
+    private func scroll(_ blocks: [PaywallBlock], top: CGFloat, statusBar: CGFloat, split: Bool = false, notice: String?) -> some View {
         GeometryReader { viewport in
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: CGFloat(layout.spacing)) {
                     ForEach(Array(blocks.enumerated()), id: \.element.id) { i, b in
                         if !(split && Self.isFlexibleSpacer(b)) {
-                            block(for: b, first: i == 0, statusBar: statusBar)
+                            block(for: b, first: i == 0, statusBar: statusBar, notice: notice)
                         }
                     }
                 }
@@ -148,10 +149,20 @@ struct PaywallScreen: View {
         }
     }
 
-    @ViewBuilder private func block(for b: PaywallBlock, first: Bool, statusBar: CGFloat) -> some View {
+    /// `notice` is the block "Couldn't load prices" takes the place of (or, a button, goes above)
+    /// while the prices are missing; other plan pickers and trial toggles have nothing to show then.
+    @ViewBuilder private func block(for b: PaywallBlock, first: Bool, statusBar: CGFloat, notice: String?) -> some View {
         let pad = CGFloat(layout.padding)
         Group {
             switch b.kind {
+            case .plans where notice != nil, .trialToggle where notice != nil:
+                if b.id == notice { PricesUnavailableView(model: model).padding(.horizontal, pad) }
+            case .cta(let c) where b.id == notice:
+                VStack(spacing: 14) {
+                    PricesUnavailableView(model: model, showsButton: false)
+                    CTAButtonView(block: c, model: model)
+                }
+                .padding(.horizontal, pad)
             case .text(let t): TextBlockView(block: t, model: model).padding(.horizontal, pad)
             case .media(let m): MediaBlockView(block: m, model: model, extraTop: first && m.fullBleed ? statusBar : 0).padding(.horizontal, m.fullBleed ? 0 : pad)
             case .features(let f): FeaturesBlockView(block: f, model: model).padding(.horizontal, pad)

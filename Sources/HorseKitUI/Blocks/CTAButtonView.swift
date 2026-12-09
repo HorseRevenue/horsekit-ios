@@ -24,7 +24,7 @@ struct CTAButtonView: View {
         VStack(spacing: 8) {
             Button { model.perform(.purchase) } label: {
                 ZStack {
-                    if model.busy == .purchasing {
+                    if model.busy == .purchasing || model.loadingPrices {
                         ProgressView().progressViewStyle(.circular).tint(textColor)
                     } else {
                         HStack(spacing: 10) {
@@ -47,7 +47,8 @@ struct CTAButtonView: View {
                 .contentShape(shape)
             }
             .buttonStyle(PressStyle())
-            .disabled(model.busy != nil || model.selected == nil)
+            // Without prices it stays live: a tap asks for them again.
+            .disabled(model.busy != nil || model.loadingPrices || (model.selected == nil && !model.pricesMissing))
             .scaleEffect(pulse ? 1.035 : 1)
             .offset(y: bounce)
             if !subtitle.isEmpty { subtitleLine(subtitle) }

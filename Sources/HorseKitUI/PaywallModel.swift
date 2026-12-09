@@ -27,7 +27,11 @@ final class PaywallModel: ObservableObject {
     enum GatedAction { case purchase, restore, open(URL), manage, redeem }
 
     let paywall: Paywall
-    let packages: [PaywallPackage]
+    /// The plans on sale. Empty while StoreKit hasn't returned the offering's products
+    /// (`pricesMissing`); filled in by `receive(_:)` when a retry gets them.
+    @Published private(set) var packages: [PaywallPackage]
+    /// The offering sells products, so a paywall with none has prices still to come.
+    let expectsPackages: Bool
     let placement: String?
     /// Real purchases through Horse; false for a preview, where buying is pretend.
     let live: Bool
@@ -45,6 +49,14 @@ final class PaywallModel: ObservableObject {
     @Published var gate: GatedAction?
     @Published var showManage = false
     @Published var showRedeem = false
+    /// Asking StoreKit again for the offering's products.
+    @Published private(set) var loadingPrices = false
+
+    /// Set by the loader: asks Horse and StoreKit again and returns the plans, or nil when
+    /// there are still none.
+    var reloadPackages: (() async -> [PaywallPackage]?)?
+    /// Set by the container: false while the app is in the background, when retries wait.
+    var appActive = true
 
     var handlers = PaywallHandlers()
     /// Set by the container: a close, which may open the next paywall instead of dismissing.
@@ -56,9 +68,10 @@ final class PaywallModel: ObservableObject {
 
     var design: PaywallDesign { paywall.design }
 
-    init(paywall: Paywall, packages: [PaywallPackage], placement: String?, live: Bool) {
+    init(paywall: Paywall, packages: [PaywallPackage], placement: String?, live: Bool, expectsPackages: Bool = false) {
         self.paywall = paywall
         self.packages = Self.applyingWinBack(packages, design: paywall.design)
+        self.expectsPackages = expectsPackages
         self.placement = placement
         self.live = live
         self.theme = PaywallTheme(theme: paywall.design.theme)
@@ -89,6 +102,53 @@ final class PaywallModel: ObservableObject {
             if case .trialToggle(let t) = b.kind, ids.contains(t.onPackage) { return t.onPackage }
         }
         return ids.first
+    }
+
+    // MARK: Prices
+
+    /// A live paywall whose offering sells products StoreKit hasn't returned: instead of plans it
+    /// says it couldn't load the prices, with a Try again button, and keeps asking.
+    var pricesMissing: Bool { live && expectsPackages && packages.isEmpty }
+
+    /// Where "Couldn't load prices" goes among the blocks on screen: in place of the first plan
+    /// picker; with none, of the first trial toggle; with neither, above the purchase button.
+    static func pricesNoticeBlock(in blocks: [PaywallBlock]) -> String? {
+        if let b = blocks.first(where: { if case .plans = $0.kind { return true }; return false }) { return b.id }
+        if let b = blocks.first(where: { if case .trialToggle = $0.kind { return true }; return false }) { return b.id }
+        return blocks.first(where: { if case .cta = $0.kind { return true }; return false })?.id
+    }
+
+    /// The plans arrived: draw them, with the design's plan selected.
+    func receive(_ packages: [PaywallPackage]) {
+        guard !packages.isEmpty else { return }
+        self.packages = Self.applyingWinBack(packages, design: design)
+        selectedID = Self.initialSelection(design: design, packages: self.packages)
+    }
+
+    /// One more try at the prices; true once the plans are here. While a try is under way
+    /// another one is not started (and returns false).
+    @discardableResult
+    func retryPrices() async -> Bool {
+        guard pricesMissing else { return true }
+        guard !loadingPrices, let reloadPackages else { return false }
+        loadingPrices = true
+        defer { loadingPrices = false }
+        if let packages = await reloadPackages(), !packages.isEmpty {
+            withAnimation(.easeInOut(duration: 0.25)) { receive(packages) }
+        }
+        return !pricesMissing
+    }
+
+    /// Asks again on a backoff (`PriceRetry.delay`) until the prices arrive or the paywall goes
+    /// away; waits while the app is in the background. The container also asks on its return.
+    func keepRetryingPrices(sleep: (TimeInterval) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }) async {
+        var attempt = 0
+        while pricesMissing, !Task.isCancelled {
+            do { try await sleep(PriceRetry.delay(attempt: attempt)) } catch { return }
+            guard appActive else { continue }
+            attempt += 1
+            if await retryPrices() { return }
+        }
     }
 
     // MARK: Packages
@@ -126,7 +186,7 @@ final class PaywallModel: ObservableObject {
     // MARK: Words
 
     /// The first Plans block, whose labels say what each plan compares with.
-    private var plansBlock: PaywallBlock.Plans? {
+    var plansBlock: PaywallBlock.Plans? {
         for b in design.content + design.footer { if case .plans(let p) = b.kind { return p } }
         return nil
     }
@@ -189,7 +249,10 @@ final class PaywallModel: ObservableObject {
         withAnimation(.easeIn(duration: 0.4)) { closeVisible = true }
     }
 
-    private func purchase() async {
+    func purchase() async {
+        // No plans yet: the button asks for the prices again. The plans then show, and the next
+        // tap buys one — never a plan the person hasn't seen the price of.
+        if pricesMissing { await retryPrices(); return }
         guard busy == nil, let p = selected else { return }
         busy = .purchasing
         defer { busy = nil }
@@ -258,6 +321,14 @@ final class PaywallModel: ObservableObject {
             alert = Alert(title: messages.errorTitle, message: error.localizedDescription)
             handlers.purchaseFailed?(error)
         }
+    }
+}
+
+/// How long a paywall without prices waits before asking StoreKit again: 2 s, 4, 8, 16, then
+/// every 30 s.
+enum PriceRetry {
+    static func delay(attempt: Int) -> TimeInterval {
+        min(30, 2 * pow(2, Double(max(0, min(attempt, 10)))))
     }
 }
 

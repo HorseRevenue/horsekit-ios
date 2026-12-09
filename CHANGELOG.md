@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.3.0 — 2026-12-09
+
+A paywall no longer shows no plans and a button that does nothing when StoreKit returns none of
+an offering's products:
+
+- **`offerings()` doesn't keep an answer without products.** When StoreKit returned none of an
+  offering's products — usually no answer from the App Store yet — the answer was cached for five
+  minutes, so every paywall in that time had no plans. Such an answer is now kept 5 seconds; the
+  next call asks StoreKit again. Complete answers are still kept five minutes.
+- **`Offering.missingProductIdentifiers`** lists the products the dashboard put in an offering that
+  StoreKit didn't return, and **`Offering.isMissingProducts`** says it lost all of them.
+- **`PaywallView` says "Couldn't load prices"** (in the paywall's language) with a Try again button
+  in place of the plans, keeps asking on a backoff (2, 4, 8, 16, then every 30 s) and as soon as
+  the app returns to the foreground, and draws the plans the moment they arrive. The purchase
+  button asks again too instead of doing nothing; the plans then show and the next tap buys, so
+  no one buys a plan without seeing its price.
+
 ## 2.2.0 — 2026-12-08
 
 Tracking links take three calls, the same in every app:

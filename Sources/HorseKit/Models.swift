@@ -206,16 +206,26 @@ public struct Offering: Identifiable, Sendable {
     /// False when the server said this offering has no paywall design; true when it has one, or
     /// didn't say (an older server), in which case asking is the only way to know.
     let mayHavePaywall: Bool
+    /// Products the dashboard put in this offering that StoreKit didn't return, so their
+    /// packages are missing from `availablePackages`: a product not yet approved or not on sale
+    /// in this storefront — or, when it is every one of them, usually no answer from the App
+    /// Store yet (`isMissingProducts`).
+    public let missingProductIdentifiers: [String]
     public var id: String { identifier }
+    /// The offering sells products but StoreKit returned none of them: drawn as it is, its
+    /// paywall would have no plans and nothing to buy. Usually passing (no connection to the App
+    /// Store yet): ask again with `invalidateOfferingsCache()` and `offerings()`.
+    public var isMissingProducts: Bool { availablePackages.isEmpty && !missingProductIdentifiers.isEmpty }
     /// The dashboard has a published paywall design for this offering.
     public var hasPaywall: Bool { paywallVersion != nil }
 
     public init(identifier: String, serverDescription: String, metadata: [String: JSONValue], availablePackages: [Package], paywallVersion: Int? = nil) {
         self.init(identifier: identifier, serverDescription: serverDescription, metadata: metadata, availablePackages: availablePackages, paywallVersion: paywallVersion, mayHavePaywall: true)
     }
-    init(identifier: String, serverDescription: String, metadata: [String: JSONValue], availablePackages: [Package], paywallVersion: Int?, mayHavePaywall: Bool) {
+    init(identifier: String, serverDescription: String, metadata: [String: JSONValue], availablePackages: [Package], paywallVersion: Int?, mayHavePaywall: Bool, missingProductIdentifiers: [String] = []) {
         self.identifier = identifier; self.serverDescription = serverDescription; self.metadata = metadata
         self.availablePackages = availablePackages; self.paywallVersion = paywallVersion; self.mayHavePaywall = mayHavePaywall || paywallVersion != nil
+        self.missingProductIdentifiers = missingProductIdentifiers
     }
 
     public var lifetime: Package? { availablePackages.first { $0.packageType == .lifetime } }

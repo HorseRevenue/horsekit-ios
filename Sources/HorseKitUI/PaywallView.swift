@@ -156,6 +156,22 @@ final class PaywallLoader: ObservableObject {
 
     private func model(for offering: Offering) async throws -> PaywallModel {
         let paywall = try await Horse.shared.paywall(for: offering, draft: draft)
+        let packages = await Self.packages(for: offering, paywall: paywall)
+        // Fully drawn on the first frame when the prefetch hasn't run (a placement's offering).
+        await PaywallAssetCache.shared.prefetch(Array(paywall.design.assetURLs.filter { $0.pathExtension.lowercased() != "mp4" && $0.pathExtension.lowercased() != "mov" }.prefix(6)))
+        // An offering that sells products StoreKit returned none of is drawn without plans,
+        // saying it couldn't load the prices, and asks again until they come.
+        let model = PaywallModel(paywall: paywall, packages: packages, placement: placement, live: true,
+                                 expectsPackages: !offering.availablePackages.isEmpty || !offering.missingProductIdentifiers.isEmpty)
+        if offering.isMissingProducts {
+            let id = offering.identifier
+            model.reloadPackages = { [weak self] in await self?.reloadPackages(offeringId: id, paywall: paywall) }
+        }
+        return model
+    }
+
+    /// The offering's plans, worded for the paywall's language and this Apple ID's offers.
+    private static func packages(for offering: Offering, paywall: Paywall) async -> [PaywallPackage] {
         let locale = Locale(identifier: paywall.locale)
         // Win-back offers only for a design that sells them, and only those this Apple ID can
         // redeem now (none below iOS 18).
@@ -166,9 +182,24 @@ final class PaywallLoader: ObservableObject {
             let eligible = await p.storeProduct.subscription?.isEligibleForIntroOffer ?? false
             packages.append(PaywallPackage(package: p, product: PaywallProductInfo(product: p.storeProduct, textLocale: locale, isEligibleForIntro: eligible, winBack: winBacks[p.storeProduct.id])))
         }
-        // Fully drawn on the first frame when the prefetch hasn't run (a placement's offering).
-        await PaywallAssetCache.shared.prefetch(Array(paywall.design.assetURLs.filter { $0.pathExtension.lowercased() != "mp4" && $0.pathExtension.lowercased() != "mov" }.prefix(6)))
-        return PaywallModel(paywall: paywall, packages: packages, placement: placement, live: true)
+        return packages
+    }
+
+    /// Asks Horse and StoreKit again for an offering that came without products: the design on
+    /// screen stays, only its plans are filled in. Nil while StoreKit still returns none.
+    private func reloadPackages(offeringId: String, paywall: Paywall) async -> [PaywallPackage]? {
+        guard Horse.isConfigured else { return nil }
+        Horse.shared.invalidateOfferingsCache()
+        do {
+            let all = try await Horse.shared.offerings()
+            offerings = all
+            guard let offering = all.offering(identifier: offeringId), !offering.availablePackages.isEmpty else { return nil }
+            PaywallLog.warn("paywall \(offeringId): prices arrived after a retry")
+            return await Self.packages(for: offering, paywall: paywall)
+        } catch {
+            PaywallLog.warn("paywall \(offeringId): prices still missing: \(error.localizedDescription)")
+            return nil
+        }
     }
 }
 
@@ -181,6 +212,7 @@ private struct PaywallContainer: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @Environment(\.paywallColors) private var colors
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         // Before the screen is drawn, so its first frame already wears the app's colours.
@@ -195,6 +227,13 @@ private struct PaywallContainer: View {
             }
             .onDisappear {
                 if model.live, Horse.isConfigured { Horse.shared.paywallClosed(offering: model.paywall.offeringId, placement: model.placement) }
+            }
+            // No prices: keep asking on a backoff while the paywall is up, and at once when the
+            // app comes back to the foreground.
+            .task(id: model.pricesMissing) { if model.pricesMissing { await model.keepRetryingPrices() } }
+            .onChange(of: scenePhase) { phase in
+                model.appActive = phase == .active
+                if phase == .active, model.pricesMissing { Task { await model.retryPrices() } }
             }
     }
 

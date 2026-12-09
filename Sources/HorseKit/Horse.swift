@@ -195,7 +195,7 @@ public final class Horse: ObservableObject {
     private var lastActiveEntitlements: Set<String> = []
     private var config: ConfigResponse?
     private var updatesTask: Task<Void, Never>?
-    private var cachedOfferings: (at: Date, value: Offerings)?
+    private var cachedOfferings: (at: Date, value: Offerings, lifetime: TimeInterval)?
     private var continuations: [UUID: AsyncStream<CustomerInfo>.Continuation] = [:]
     private var syncInFlight: Task<CustomerInfo?, Never>?
     /// Stored on devices and on the server, so it keeps its pre-rename spelling: the SDK
@@ -509,10 +509,14 @@ public final class Horse: ObservableObject {
 
     // MARK: Offerings
 
-    /// Offerings with StoreKit products resolved. Cached for 5 minutes.
+    /// Offerings with StoreKit products resolved. Cached for 5 minutes — except an answer in which
+    /// an offering lost every product it sells because StoreKit returned none of them (no
+    /// connection to the App Store yet, a sandbox hiccup): that one is kept only
+    /// `incompleteOfferingsLifetime` seconds, so the next call asks StoreKit again instead of
+    /// handing out a paywall with no plans for five minutes.
     public func offerings() async throws -> Offerings {
         if configuration.startPolicy == .onDemand { await retryPending() }
-        if let c = cachedOfferings, Date().timeIntervalSince(c.at) < 300 { return c.value }
+        if let c = cachedOfferings, Date().timeIntervalSince(c.at) < c.lifetime { return c.value }
         let wire = try await api.offerings(appUserID: appUserID)
         let productIds = Set(wire.offerings.flatMap { $0.packages.map(\.platformProductIdentifier) })
         let products: [Product]
@@ -521,25 +525,48 @@ public final class Horse: ObservableObject {
         } catch {
             throw HorseError.storeKit(underlying: error.localizedDescription)
         }
-        let byId = Dictionary(uniqueKeysWithValues: products.map { ($0.id, $0) })
+        let offerings = Self.resolve(wire, products: Dictionary(products.map { ($0.id, $0) }) { a, _ in a })
+        let lifetime = Self.cacheLifetime(for: offerings)
+        cachedOfferings = (Date(), offerings, lifetime)
+        if lifetime < Self.offeringsLifetime {
+            let empty = offerings.all.values.filter(\.isMissingProducts).map(\.identifier).sorted()
+            HorseLog.warn("offerings: StoreKit returned no products for \(empty.joined(separator: ", ")) — not caching this answer, the next call asks again")
+        }
+        // The current offering's design and its images, so the paywall opens fully drawn.
+        if let current = offerings.current, current.hasPaywall { prefetchPaywall(for: current) }
+        analytics?.record(EventRules.Name.offeringsFetched, props: ["count": offerings.all.count], offeringId: wire.currentOfferingId)
+        return offerings
+    }
+
+    /// How long a complete answer from `offerings()` is reused.
+    nonisolated static let offeringsLifetime: TimeInterval = 300
+    /// How long an answer with an offering that lost all its products is reused: long enough
+    /// that several views asking at once share one fetch, short enough that the next tap asks
+    /// StoreKit again.
+    nonisolated static let incompleteOfferingsLifetime: TimeInterval = 5
+
+    nonisolated static func cacheLifetime(for offerings: Offerings) -> TimeInterval {
+        offerings.all.values.contains(where: \.isMissingProducts) ? incompleteOfferingsLifetime : offeringsLifetime
+    }
+
+    /// The server's offerings with StoreKit's products in place; a package whose product StoreKit
+    /// didn't return is left out, and its product id noted on the offering.
+    nonisolated static func resolve(_ wire: OfferingsResponse, products byId: [String: Product]) -> Offerings {
         var all: [String: Offering] = [:]
         for o in wire.offerings {
             var packages: [Package] = []
+            var missing: [String] = []
             for p in o.packages {
                 guard let product = byId[p.platformProductIdentifier] else {
-                    HorseLog.warn("offering \(o.identifier): product \(p.platformProductIdentifier) not returned by StoreKit (not in ASC / not approved / wrong bundle) — skipped")
+                    HorseLog.warn("offering \(o.identifier): product \(p.platformProductIdentifier) not returned by StoreKit (not in ASC / not approved / wrong bundle, or no connection to the App Store) — skipped")
+                    missing.append(p.platformProductIdentifier)
                     continue
                 }
                 packages.append(Package(identifier: p.identifier, packageType: PackageType(rawValue: p.packageType) ?? .custom, storeProduct: product, offeringIdentifier: o.identifier))
             }
-            all[o.identifier] = Offering(identifier: o.identifier, serverDescription: o.description, metadata: o.metadata, availablePackages: packages, paywallVersion: o.paywall?.version, mayHavePaywall: !o.saysPaywall)
+            all[o.identifier] = Offering(identifier: o.identifier, serverDescription: o.description, metadata: o.metadata, availablePackages: packages, paywallVersion: o.paywall?.version, mayHavePaywall: !o.saysPaywall, missingProductIdentifiers: missing)
         }
-        let offerings = Offerings(all: all, current: wire.currentOfferingId.flatMap { all[$0] }, placements: wire.placements)
-        cachedOfferings = (Date(), offerings)
-        // The current offering's design and its images, so the paywall opens fully drawn.
-        if let current = offerings.current, current.hasPaywall { prefetchPaywall(for: current) }
-        analytics?.record(EventRules.Name.offeringsFetched, props: ["count": all.count], offeringId: wire.currentOfferingId)
-        return offerings
+        return Offerings(all: all, current: wire.currentOfferingId.flatMap { all[$0] }, placements: wire.placements)
     }
 
     public func invalidateOfferingsCache() { cachedOfferings = nil }
